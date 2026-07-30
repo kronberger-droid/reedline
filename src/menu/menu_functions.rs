@@ -853,7 +853,11 @@ mod tests {
         let mut saved = None;
         let (input, pos) = resolve_completer_input(&editor, &mut saved, &MenuSettings::default());
         let suggestions = completer.complete(&input, pos);
-        replace_in_buffer(suggestions.into_iter().next(), &mut editor, None);
+        replace_in_buffer(
+            suggestions.suggestions().first().cloned(),
+            &mut editor,
+            None,
+        );
 
         assert_eq!(editor.get_buffer(), expected);
     }

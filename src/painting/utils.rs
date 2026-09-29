@@ -88,6 +88,15 @@ pub(crate) fn line_width(line: &str) -> usize {
     strip_ansi(line).width()
 }
 
+/// Whether printing `text` puts nothing on screen and moves the cursor
+/// nowhere: empty, or escape sequences alone. A highlighter wraps even an
+/// empty buffer in styling, which is text to a caller that only checks for
+/// emptiness. Stricter than a zero width, since a newline is zero wide and
+/// still moves the cursor.
+pub(crate) fn draws_nothing(text: &str) -> bool {
+    strip_ansi(text).is_empty()
+}
+
 /// Which row to move to when printing `pieces` lands the cursor on the
 /// terminal's right margin, in the *deferred wrap* state.
 ///

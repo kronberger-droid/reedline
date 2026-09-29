@@ -1980,13 +1980,27 @@ impl Reedline {
     }
 
     fn handle_mouse_click(&mut self, column: u16, row: u16) -> Result<()> {
+        if self.last_render_snapshot.is_none() {
+            return Ok(());
+        }
+        if self.input_mode != InputMode::Regular || self.menus.iter().any(|m| m.is_active()) {
+            return Ok(());
+        }
+        // A click arrives in screen rows. The snapshot of a first paint holds
+        // the painter's guess for the prompt's row; ask for the real one now
+        // and move the snapshot onto it.
+        if self.painter.anchor_is_deferred() {
+            let guessed = self.painter.prompt_start_row_hint();
+            self.painter.resolve_deferred_anchor()?;
+            let actual = self.painter.prompt_start_row_hint();
+            if let Some(snapshot) = &mut self.last_render_snapshot {
+                snapshot.shift_rows(i32::from(actual) - i32::from(guessed));
+            }
+        }
         let snapshot = match &self.last_render_snapshot {
             Some(snapshot) => snapshot,
             None => return Ok(()),
         };
-        if self.input_mode != InputMode::Regular || self.menus.iter().any(|m| m.is_active()) {
-            return Ok(());
-        }
         let buffer = self.editor.get_buffer();
         if let Some(offset) = self.painter.screen_to_buffer_offset(snapshot, column, row) {
             if buffer.is_char_boundary(offset) {
@@ -2783,6 +2797,13 @@ impl Reedline {
             &after_cursor,
             &hint,
         );
+
+        // A menu sizes itself from the rows left below the prompt, which needs
+        // the prompt's row. The first paint of a line never asked for it; ask
+        // now, before the menu reads a guess.
+        if self.menus.iter().any(|menu| menu.is_active()) {
+            self.painter.resolve_deferred_anchor()?;
+        }
 
         // Updating the working details of the active menu
         for menu in self.menus.iter_mut() {

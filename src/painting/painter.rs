@@ -1,9 +1,12 @@
 use crate::terminal_extensions::semantic_prompt::{PromptKind, SemanticPromptMarkers};
 use crate::{CursorConfig, PromptEditMode};
 
+#[cfg(feature = "external_printer")]
+use crate::LineBuffer;
 use {
     super::utils::{
-        advance_grapheme, coerce_crlf, deferred_wrap_row, line_width, resolve_wrap, wrap_position,
+        advance_grapheme, coerce_crlf, deferred_wrap_row, draws_nothing, line_width, resolve_wrap,
+        wrap_position,
     },
     crate::{
         menu::{Menu, ReedlineMenu},
@@ -12,7 +15,7 @@ use {
         Prompt,
     },
     crossterm::{
-        cursor::{self, MoveTo, RestorePosition, SavePosition},
+        cursor::{self, MoveTo, MoveUp, RestorePosition, SavePosition},
         style::{Attribute, Print, ResetColor, SetAttribute},
         terminal::{self, Clear, ClearType},
         QueueableCommand,
@@ -21,8 +24,6 @@ use {
     std::ops::RangeInclusive,
     unicode_segmentation::UnicodeSegmentation,
 };
-#[cfg(feature = "external_printer")]
-use {crate::LineBuffer, crossterm::cursor::MoveUp};
 
 // Returns a string that skips N number of lines with the next offset of lines
 // An offset of 0 would return only one line after skipping the required lines
@@ -221,6 +222,20 @@ pub struct RenderSnapshot {
     pub right_prompt: Option<RightPromptBounds>,
 }
 
+impl RenderSnapshot {
+    /// Move every screen row in the snapshot by `delta`, for a snapshot taken
+    /// while the prompt's row was still a guess and has since been learned.
+    pub(crate) fn shift_rows(&mut self, delta: i32) {
+        let shift =
+            |row: u16| -> u16 { (i32::from(row) + delta).clamp(0, i32::from(u16::MAX)) as u16 };
+        self.prompt_start_row = shift(self.prompt_start_row);
+        self.menu_start_row = self.menu_start_row.map(shift);
+        if let Some(rp) = &mut self.right_prompt {
+            rp.row = shift(rp.row);
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum PromptRowSelector {
     UseExistingPrompt { start_row: u16 },
@@ -299,6 +314,27 @@ pub(crate) enum PromptStartRow {
     Resized { cursor_row: u16 },
     /// Row matches the terminal as of the last successful query or paint.
     Verified(u16),
+    /// A new `read_line` on a row the terminal was never asked about. The
+    /// prompt starts on the row the host left the cursor on, at column 0,
+    /// and the first paint draws relative to that cell rather than to a row
+    /// number, so no query has to be answered before the prompt appears
+    /// (nushell/reedline#1231). `guess` is the highest row that start can be
+    /// on, the bottom one, for the readers that want a number before any
+    /// query has been made; a guess that errs high is the one the drift check
+    /// can repair.
+    Unanchored { guess: u16 },
+    /// The first paint went out relative and parked the cursor
+    /// `cursor_rows_below_start` rows under the prompt's first row. The next
+    /// paint that needs the row asks the terminal once and subtracts, which
+    /// is exact as long as nothing else has moved the cursor since; anything
+    /// that might have goes through [`PromptStartRow::invalidate`], which
+    /// demotes this to `Stale(guess)`. `guess` is again the highest possible
+    /// start row: the cursor is on screen, so the start is at least
+    /// `cursor_rows_below_start` rows above the bottom.
+    Deferred {
+        cursor_rows_below_start: u16,
+        guess: u16,
+    },
 }
 
 impl PromptStartRow {
@@ -312,8 +348,20 @@ impl PromptStartRow {
             // Between a resize and the next paint only the cursor row is known.
             // The prompt starts on it or above it.
             PromptStartRow::Resized { cursor_row } => cursor_row,
+            // Before the terminal has been asked, the bottom-most row the
+            // prompt can start on.
+            PromptStartRow::Unanchored { guess } | PromptStartRow::Deferred { guess, .. } => guess,
             PromptStartRow::Unverified => 0,
         }
+    }
+
+    /// Whether the row still has to be learned from the terminal before an
+    /// absolute paint can trust it.
+    pub(crate) fn is_deferred(self) -> bool {
+        matches!(
+            self,
+            PromptStartRow::Unanchored { .. } | PromptStartRow::Deferred { .. }
+        )
     }
 
     /// Turn a [`PromptStartRow::Resized`] cursor row into the row the prompt
@@ -340,9 +388,19 @@ impl PromptStartRow {
     }
 
     /// Demote to stale, preserving the last-known row if any. Idempotent.
+    ///
+    /// A deferred row keeps only its guess: the cursor offset it was going
+    /// to subtract is worthless once something else may have moved the
+    /// cursor.
     pub(crate) fn invalidate(&mut self) {
-        if let PromptStartRow::Verified(r) = *self {
-            *self = PromptStartRow::Stale(r);
+        match *self {
+            PromptStartRow::Verified(r) => *self = PromptStartRow::Stale(r),
+            PromptStartRow::Unanchored { guess } | PromptStartRow::Deferred { guess, .. } => {
+                *self = PromptStartRow::Stale(guess);
+            }
+            PromptStartRow::Stale(_)
+            | PromptStartRow::Resized { .. }
+            | PromptStartRow::Unverified => {}
         }
     }
 }
@@ -363,8 +421,10 @@ pub struct Painter {
     /// The right prompt as last rendered, with the bounds it was drawn at and
     /// its color already applied: the exit erase clears the cursor's row to the
     /// right, and `move_cursor_to_end` has no `prompt` to re-derive the color
-    /// from, so both have to be captured during the paint.
-    exit_right_prompt: Option<(String, RightPromptBounds)>,
+    /// from, so both have to be captured during the paint. The last element is
+    /// the row it sits on counted from the prompt's first row, which is how the
+    /// exit path finds it again while the absolute row is still deferred.
+    exit_right_prompt: Option<(String, RightPromptBounds, u16)>,
     /// Optional semantic prompt markers for terminal integration (OSC 133/633)
     semantic_markers: Option<Box<dyn SemanticPromptMarkers>>,
     /// Layout computed during the last paint cycle.
@@ -577,7 +637,13 @@ impl Painter {
     /// Returns the state necessary before suspending the painter (to run a host command event).
     ///
     /// This state will be used to re-initialize the painter to re-use last prompt if possible.
-    pub fn state_before_suspension(&self) -> PainterSuspendedState {
+    pub fn state_before_suspension(&mut self) -> PainterSuspendedState {
+        // One DSR round-trip per suspension is cheap next to whatever the host
+        // is about to run, and it turns "might have scrolled" into a fact.
+        let cursor = self.measure_cursor_position().ok().flatten();
+        // The same answer settles a row the first paint left deferred, so the
+        // range below is the real one rather than the guess.
+        self.resolve_deferred_anchor_from(cursor);
         let start_row = self.prompt_start_row.last_known_row();
         let final_row = start_row + self.last_required_lines;
         PainterSuspendedState {
@@ -585,12 +651,63 @@ impl Painter {
             // `final_row` can overshoot the last visible row for a prompt at the very
             // bottom, so this is `>=` rather than an equality.
             was_flush_at_bottom: final_row >= self.screen_height().saturating_sub(1),
-            // One DSR round-trip per suspension is cheap next to whatever the host
-            // is about to run, and it turns "might have scrolled" into a fact.
-            cursor: cursor_position_for_term(&self.stdout, self.term_is_dumb)
-                .ok()
-                .flatten(),
+            cursor,
         }
+    }
+
+    /// Settle a deferred row from a cursor position the terminal reported, or
+    /// from none. See [`Painter::resolve_deferred_anchor`].
+    fn resolve_deferred_anchor_from(&mut self, cursor: Option<(u16, u16)>) {
+        let rows_below_start = match self.prompt_start_row {
+            // Nothing painted yet, so the cursor still sits on the start row.
+            PromptStartRow::Unanchored { .. } => 0,
+            PromptStartRow::Deferred {
+                cursor_rows_below_start,
+                ..
+            } => cursor_rows_below_start,
+            _ => return,
+        };
+        match cursor {
+            Some((_, cursor_row)) => {
+                let anchor = cursor_row.saturating_sub(rows_below_start);
+                self.grow_screen_height_to_fit_row(anchor);
+                self.prompt_start_row.mark_verified(anchor);
+            }
+            // No answer: keep the guess, and keep asking. A guess that errs
+            // high is the one the drift check can repair, and the bottom row
+            // errs high by construction.
+            None => self.prompt_start_row.invalidate(),
+        }
+    }
+
+    /// Ask the terminal for the row a relative first paint never needed, and
+    /// settle the anchor on it. A no-op once the row is known.
+    ///
+    /// Where the first paint parked the cursor is recorded in the state, so
+    /// one reply gives the prompt's first row exactly. Flushes first: the
+    /// query goes out through crossterm on stdout, unbuffered, and whatever is
+    /// queued here (a `Hide`, in `repaint_buffer`) has to reach the terminal
+    /// before it.
+    pub(crate) fn resolve_deferred_anchor(&mut self) -> Result<()> {
+        if !self.prompt_start_row.is_deferred() {
+            return Ok(());
+        }
+        self.stdout.flush()?;
+        let cursor = self.measure_cursor_position().ok().flatten();
+        self.resolve_deferred_anchor_from(cursor);
+        Ok(())
+    }
+
+    /// Whether the prompt's row is still to be learned from the terminal.
+    pub(crate) fn anchor_is_deferred(&self) -> bool {
+        self.prompt_start_row.is_deferred()
+    }
+
+    /// The row the painter currently believes the prompt starts on, verified
+    /// or not. What a paint's snapshot recorded, so a caller can tell how far
+    /// a later answer moved it.
+    pub(crate) fn prompt_start_row_hint(&self) -> u16 {
+        self.prompt_start_row.last_known_row()
     }
 
     /// Sets the prompt origin position and screen size for a new line editor
@@ -612,31 +729,67 @@ impl Painter {
         reported_size: (u16, u16),
         suspended_state: Option<&PainterSuspendedState>,
     ) -> Result<()> {
-        // Update the terminal size
-        self.terminal_size = {
-            // if reported size is 0, 0 -
-            // use a default size to avoid divide by 0 panics
-            if reported_size == (0, 0) {
-                (80, 24)
-            } else {
-                reported_size
-            }
-        };
-        self.anchor_prompt(suspended_state)
+        let size_known = self.refresh_terminal_size(reported_size);
+        match suspended_state {
+            Some(state) => self.anchor_prompt(state),
+            None => self.defer_prompt_anchor(size_known),
+        }
     }
 
-    /// Establishes the prompt's start row for a new line editor invocation by
-    /// asking the terminal where the cursor is.
-    fn anchor_prompt(&mut self, suspended_state: Option<&PainterSuspendedState>) -> Result<()> {
-        // Hide before asking, not only before painting. `move_cursor_to_end`
-        // left the cursor shown at column 0 of the row the next prompt lands
-        // on, and the wait for the query's reply is the longest stretch
-        // between that newline and the paint, so a fast terminal renders the
-        // bare cursor for a frame (#1231). Flushed: the query goes out through
-        // crossterm on stdout, unbuffered, and this hide sits in the stderr
-        // buffer until then. `repaint_buffer` ends with Show. The dumb-terminal
-        // arm below makes no query and needs no hide, but a branch to skip it
-        // would buy nothing, since `repaint_buffer` hides there as well.
+    /// Record the size the terminal reported. Returns whether it reported one
+    /// at all: `(0, 0)` is replaced by a default that keeps the layout math
+    /// from dividing by zero, but it is not a width anything should be laid
+    /// out against on purpose.
+    fn refresh_terminal_size(&mut self, reported_size: (u16, u16)) -> bool {
+        let known = reported_size != (0, 0);
+        self.terminal_size = if known { reported_size } else { (80, 24) };
+        known
+    }
+
+    /// Start a new prompt on the row the cursor is on, without asking the
+    /// terminal which row that is.
+    ///
+    /// The host left the cursor wherever its last output ended. The prompt
+    /// belongs at column 0 of a row of its own, which a query used to decide:
+    /// column 0 means this row, anything else the next. Printing a screen
+    /// width of spaces settles it without one: at column 0 they fill the row
+    /// exactly and leave the wrap pending, so the carriage return lands back
+    /// on the same row; from any other column they run over the margin and
+    /// wrap onto the next. The row is blank either way. That is the `PROMPT_SP`
+    /// trick zsh has used for decades. Skipped where the width is not
+    /// trustworthy or the terminal may not wrap: a size the terminal did not
+    /// report, or `TERM=dumb`.
+    ///
+    /// Nothing is flushed. The first paint follows in the same write, so the
+    /// terminal never renders a bare cursor waiting for a reply, which is what
+    /// the query cost on a fast display (nushell/reedline#1231). The row is
+    /// learned when a later paint needs it, see
+    /// [`Painter::resolve_deferred_anchor`].
+    fn defer_prompt_anchor(&mut self, size_known: bool) -> Result<()> {
+        if size_known && !self.term_is_dumb {
+            self.stdout
+                .queue(Print(" ".repeat(self.screen_width() as usize)))?
+                .queue(Print("\r"))?;
+        }
+        self.prompt_start_row = PromptStartRow::Unanchored {
+            guess: self.screen_height().saturating_sub(1),
+        };
+        Ok(())
+    }
+
+    /// Establishes the prompt's start row when resuming after the host ran a
+    /// command in the middle of a line, by asking the terminal where the
+    /// cursor is. Whether the prompt can be redrawn where it was depends on
+    /// that answer, so this is the one anchoring that still waits for it.
+    fn anchor_prompt(&mut self, suspended_state: &PainterSuspendedState) -> Result<()> {
+        // Hide before asking, not only before painting: the wait for the
+        // reply is the longest stretch before the paint, and a fast terminal
+        // renders the bare cursor for a frame (#1231). Flushed: the query goes
+        // out through crossterm on stdout, unbuffered, and this hide sits in
+        // the stderr buffer until then. `repaint_buffer` ends with Show. The
+        // dumb-terminal arm below makes no query and needs no hide, but a
+        // branch to skip it would buy nothing, since `repaint_buffer` hides
+        // there as well.
         self.stdout.queue(cursor::Hide)?;
         self.stdout.flush()?;
 
@@ -674,7 +827,7 @@ impl Painter {
                 return Ok(());
             }
         };
-        let prompt_selector = select_prompt_row(suspended_state, position);
+        let prompt_selector = select_prompt_row(Some(suspended_state), position);
         let new_row = match prompt_selector {
             PromptRowSelector::UseExistingPrompt { start_row } => start_row,
             PromptRowSelector::MakeNewPrompt { new_row } => {
@@ -742,6 +895,36 @@ impl Painter {
         // Calibrate prompt start position for multi-line prompt/content before cursor. Check issue #841/#848/#930
         self.prompt_start_row.resolve_resize(lines_before_cursor);
 
+        // The first paint of a line draws relative to wherever the cursor is
+        // and never asks the terminal for a row. It can only do so while the
+        // whole paint ends at the cursor: text after it, a hint or a menu would
+        // need a save and restore around it, and a paint that scrolls the
+        // screen under a saved position restores to the wrong row. Those
+        // cases, and a buffer taller than the screen, take the absolute path
+        // below, which asks first exactly as every later paint does. Text
+        // that is only styling, which a highlighter emits around an empty
+        // buffer, draws nothing and so counts as absent.
+        let required_lines = lines.required_lines(screen_width, false, menu);
+        let relative_first_paint =
+            matches!(self.prompt_start_row, PromptStartRow::Unanchored { .. })
+                && required_lines < self.screen_height()
+                && menu.is_none()
+                && draws_nothing(&lines.after_cursor)
+                && draws_nothing(&lines.hint);
+
+        // A row the first paint left for later: ask now, under the hide just
+        // queued, so the wait shows nothing (nushell/reedline#1231). Asked once
+        // per line rather than once per paint, since the answer is exact and
+        // `mark_verified` keeps it.
+        let mut asked_this_paint = false;
+        if self.prompt_start_row.is_deferred()
+            && !relative_first_paint
+            && required_lines < self.screen_height()
+        {
+            self.resolve_deferred_anchor()?;
+            asked_this_paint = true;
+        }
+
         // Reconcile a stale anchor: something yielded the tty since the last paint
         // (a resize, an external completer, `$EDITOR`) and may have scrolled our
         // content.
@@ -751,9 +934,20 @@ impl Painter {
             // homing to row 0, which would yank the prompt to the top. The `+1`
             // allows for output that left the cursor on the prompt row.
             // See nushell/reedline#1130.
-            let anchor = match self.measure_cursor_position() {
-                Ok(Some((_, cursor_row))) if cursor_row + 1 < row => cursor_row,
-                _ => row,
+            //
+            // A terminal that just failed to answer is not asked a second time
+            // in the same paint; the guess it left behind errs high, which is
+            // the side the next paint's check can repair.
+            let anchor = if asked_this_paint {
+                row
+            } else {
+                // The hide queued above has to reach the terminal before the
+                // query, which crossterm sends past this buffer.
+                self.stdout.flush()?;
+                match self.measure_cursor_position() {
+                    Ok(Some((_, cursor_row))) if cursor_row + 1 < row => cursor_row,
+                    _ => row,
+                }
             };
             // The measure above grew the height to fit the row it read, but the
             // anchor kept here can be further down than that. Grow to fit the
@@ -777,7 +971,6 @@ impl Painter {
         // would judge against the old, short one and reset the anchor to row 0.
         let screen_height = self.screen_height();
         let remaining_lines = self.remaining_lines();
-        let required_lines = lines.required_lines(screen_width, false, menu);
 
         // Marking the painter state as larger buffer to avoid animations
         self.large_buffer = required_lines >= screen_height;
@@ -789,6 +982,10 @@ impl Painter {
             }
             // The reset puts the prompt at row 0; cache is back in sync.
             self.prompt_start_row.mark_verified(0);
+        } else if relative_first_paint {
+            // No row to scroll ahead from. Printing past the bottom scrolls
+            // the terminal instead, and every distance inside the block is
+            // the same afterwards, which is all a relative paint relies on.
         } else if required_lines >= remaining_lines {
             let extra = required_lines.saturating_sub(remaining_lines);
             self.queue_universal_scroll(extra)?;
@@ -796,17 +993,21 @@ impl Painter {
             self.prompt_start_row.mark_verified(scrolled_row);
         }
 
-        // Moving the cursor to the start of the prompt
-        // from this position everything will be printed
-        let anchor_row = self.prompt_start_row.last_known_row();
-        self.clear_from_anchor(anchor_row)?;
-
         let layout = self.compute_layout(lines, menu);
 
-        let margin_cursor_row = if self.large_buffer {
-            self.print_large_buffer(prompt, lines, menu, use_ansi_coloring, &layout)?
+        let margin_cursor_row = if relative_first_paint {
+            self.print_first_buffer_relative(prompt, lines, use_ansi_coloring, &layout)?;
+            None
         } else {
-            self.print_small_buffer(prompt, lines, menu, use_ansi_coloring, &layout)?
+            // Moving the cursor to the start of the prompt
+            // from this position everything will be printed
+            let anchor_row = self.prompt_start_row.last_known_row();
+            self.clear_from_anchor(anchor_row)?;
+            if self.large_buffer {
+                self.print_large_buffer(prompt, lines, menu, use_ansi_coloring, &layout)?
+            } else {
+                self.print_small_buffer(prompt, lines, menu, use_ansi_coloring, &layout)?
+            }
         };
 
         self.exit_right_prompt = layout.right_prompt.map(|rp| {
@@ -816,7 +1017,7 @@ impl Painter {
             } else {
                 text.into_owned()
             };
-            (text, rp)
+            (text, rp, self.right_prompt_row_in_block(lines))
         });
 
         self.last_layout = Some(layout);
@@ -835,8 +1036,11 @@ impl Painter {
         // cursor, so disambiguating it earlier either writes a glyph onto an
         // unreserved row or overwrites the cell the next row's first grapheme
         // belongs in. Nothing is drawn at this point, so a bare move disturbs
-        // neither.
-        self.queue_cursor_placement(margin_cursor_row)?;
+        // neither. A relative first paint ends at the cursor and saved nothing,
+        // so there is nothing to restore.
+        if !relative_first_paint {
+            self.queue_cursor_placement(margin_cursor_row)?;
+        }
 
         let shape = cursor_config
             .as_ref()
@@ -1147,6 +1351,158 @@ impl Painter {
         (row < self.screen_height()).then_some(row)
     }
 
+    /// Erase everything from the cursor's row down, without knowing which row
+    /// that is. Same tmux dodge as [`Painter::clear_from_anchor`]: the row may
+    /// be 0, so the erase starts one column in and the cursor steps back
+    /// afterwards. The skipped cell is blank, since the row was either
+    /// cleared by the host's newline or by the spaces `defer_prompt_anchor`
+    /// ran across it.
+    fn clear_below_here(&mut self) -> Result<()> {
+        self.stdout
+            .queue(cursor::MoveToColumn(1))?
+            .queue(Clear(ClearType::FromCursorDown))?
+            .queue(cursor::MoveToColumn(0))?;
+        Ok(())
+    }
+
+    /// The row of the block the right prompt sits on, counted from the
+    /// prompt's first row.
+    fn right_prompt_row_in_block(&self, lines: &PromptLines) -> u16 {
+        if lines.right_prompt_on_last_line {
+            lines.prompt_height(self.screen_width()).saturating_sub(1)
+        } else {
+            0
+        }
+    }
+
+    /// The first paint of a line, addressed from the cursor rather than from
+    /// a row number. See `repaint_buffer` for when it applies; what it draws
+    /// is [`Painter::print_small_buffer`] minus everything after the cursor.
+    ///
+    /// Two places need a row and get a distance instead. The right prompt is
+    /// reached by moving up from the row the prompt ended on, which the
+    /// layout knows. And the margin: a prompt that fills its last row exactly
+    /// leaves the wrap pending, a state a save and restore may or may not
+    /// carry, so the cursor is put on the next row's first column with a
+    /// newline, which every terminal reads the same way. The same newline
+    /// goes out when the text before the cursor ends on the margin, so the
+    /// cursor rests on the home column of the next row as it does after an
+    /// absolute paint (#1141). Both scroll the screen when that next row is
+    /// past the bottom, which is what the wrap itself would have done.
+    ///
+    /// Ends by recording how many rows below the prompt's first row the
+    /// cursor now sits, which is what turns a later cursor query into the
+    /// row this paint never needed.
+    fn print_first_buffer_relative(
+        &mut self,
+        prompt: &dyn Prompt,
+        lines: &PromptLines,
+        use_ansi_coloring: bool,
+        layout: &PromptLayout,
+    ) -> Result<()> {
+        let screen_width = self.screen_width();
+        self.clear_below_here()?;
+
+        if let Some(markers) = &self.semantic_markers {
+            self.stdout
+                .queue(Print(markers.prompt_start(PromptKind::Primary)))?;
+        }
+        if use_ansi_coloring {
+            self.stdout
+                .queue(Print(prompt.get_prompt_color().prefix()))?;
+        }
+        self.stdout
+            .queue(Print(&coerce_crlf(&lines.prompt_str_left)))?;
+        if use_ansi_coloring {
+            self.stdout
+                .queue(Print(prompt.get_indicator_color().prefix()))?;
+        }
+        self.stdout
+            .queue(Print(&coerce_crlf(&lines.prompt_indicator)))?;
+        if use_ansi_coloring {
+            self.stdout
+                .queue(Print(prompt.get_prompt_right_color().prefix()))?;
+        }
+
+        if let Some(rp) = &layout.right_prompt {
+            let rows_up = lines
+                .prompt_height(screen_width)
+                .saturating_sub(1)
+                .saturating_sub(self.right_prompt_row_in_block(lines));
+            self.stdout.queue(SavePosition)?;
+            if rows_up > 0 {
+                self.stdout.queue(MoveUp(rows_up))?;
+            }
+            self.stdout.queue(cursor::MoveToColumn(rp.start_col))?;
+            if let Some(markers) = &self.semantic_markers {
+                self.stdout
+                    .queue(Print(markers.prompt_start(PromptKind::Right)))?;
+            }
+            self.stdout
+                .queue(Print(&coerce_crlf(&lines.prompt_str_right)))?
+                .queue(RestorePosition)?;
+        }
+
+        // Pieces as the terminal saw them, newlines included, so the walk
+        // below lands on the row the terminal will report.
+        let prompt_pieces = [&*lines.prompt_str_left, &*lines.prompt_indicator];
+        let prompt_on_margin = deferred_wrap_row(prompt_pieces, screen_width).is_some();
+        if prompt_on_margin {
+            self.stdout.queue(Print("\r\n"))?;
+        }
+
+        if let Some(markers) = &self.semantic_markers {
+            self.stdout.queue(Print(markers.command_input_start()))?;
+        }
+        if use_ansi_coloring {
+            self.stdout
+                .queue(SetAttribute(Attribute::Reset))?
+                .queue(ResetColor)?;
+        }
+        self.stdout.queue(Print(&lines.before_cursor))?;
+        // Both draw nothing, see `repaint_buffer`, but the styling they carry
+        // is what leaves the terminal's attributes reset after the paint.
+        self.stdout
+            .queue(Print(&lines.after_cursor))?
+            .queue(Print(&lines.hint))?;
+
+        // Walked as a bare newline: `\r\n` is one grapheme cluster, which the
+        // walk would read as a zero-width glyph rather than a row.
+        let after_prompt = if prompt_on_margin { "\n" } else { "" };
+        let pieces = [
+            &*lines.prompt_str_left,
+            &*lines.prompt_indicator,
+            after_prompt,
+            &*lines.before_cursor,
+        ];
+        let cursor_on_margin = deferred_wrap_row(pieces, screen_width).is_some();
+        if cursor_on_margin {
+            self.stdout.queue(Print("\r\n"))?;
+        }
+        let at_end = if cursor_on_margin { "\n" } else { "" };
+        let cursor_rows_below_start = wrap_position(
+            [
+                &*lines.prompt_str_left,
+                &*lines.prompt_indicator,
+                after_prompt,
+                &*lines.before_cursor,
+                at_end,
+            ],
+            screen_width,
+        )
+        .map_or(0, |(_, row)| row);
+
+        // The guess stays the bottom row rather than tightening by the rows
+        // just counted: the layout above was computed against it, and a
+        // snapshot shifted onto the real row later moves every row by the
+        // same distance only if they all started from the same base.
+        self.prompt_start_row = PromptStartRow::Deferred {
+            cursor_rows_below_start,
+            guess: self.screen_height().saturating_sub(1),
+        };
+        Ok(())
+    }
+
     fn print_small_buffer(
         &mut self,
         prompt: &dyn Prompt,
@@ -1393,7 +1749,8 @@ impl Painter {
             .queue(Clear(ClearType::All))?
             .queue(MoveTo(0, 0))?
             .flush()?;
-        self.initialize_prompt_position(None)
+        self.anchor_at_home(terminal::size()?);
+        Ok(())
     }
 
     pub(crate) fn clear_scrollback(&mut self) -> Result<()> {
@@ -1402,7 +1759,15 @@ impl Painter {
             .queue(Clear(ClearType::Purge))?
             .queue(MoveTo(0, 0))?
             .flush()?;
-        self.initialize_prompt_position(None)
+        self.anchor_at_home(terminal::size()?);
+        Ok(())
+    }
+
+    /// The cursor was just put on the home cell, so the prompt starts on row
+    /// 0 and there is nothing to ask the terminal.
+    fn anchor_at_home(&mut self, reported_size: (u16, u16)) {
+        self.refresh_terminal_size(reported_size);
+        self.prompt_start_row.mark_verified(0);
     }
 
     /// Park the cursor below the entry on the way out of `read_line`.
@@ -1417,10 +1782,26 @@ impl Painter {
         if let Some(after_cursor) = &self.after_cursor_lines {
             self.stdout.queue(Print(after_cursor))?;
         }
-        if let Some((text, rp)) = &self.exit_right_prompt {
+        if let Some((text, rp, row_in_block)) = &self.exit_right_prompt {
+            self.stdout.queue(SavePosition)?;
+            match self.prompt_start_row {
+                // Never asked for the row: reach it from the cursor instead,
+                // which the first paint left a known number of rows below it.
+                PromptStartRow::Deferred {
+                    cursor_rows_below_start,
+                    ..
+                } => {
+                    let rows_up = cursor_rows_below_start.saturating_sub(*row_in_block);
+                    if rows_up > 0 {
+                        self.stdout.queue(MoveUp(rows_up))?;
+                    }
+                    self.stdout.queue(cursor::MoveToColumn(rp.start_col))?;
+                }
+                _ => {
+                    self.stdout.queue(cursor::MoveTo(rp.start_col, rp.row))?;
+                }
+            }
             self.stdout
-                .queue(SavePosition)?
-                .queue(cursor::MoveTo(rp.start_col, rp.row))?
                 .queue(Print(text))?
                 .queue(SetAttribute(Attribute::Reset))?
                 .queue(ResetColor)?
@@ -1831,102 +2212,323 @@ mod tests {
         );
     }
 
+    /// A suspended state whose prompt sat on rows 2..=3, for the resume path.
+    fn suspended_on_rows_2_to_3() -> PainterSuspendedState {
+        PainterSuspendedState {
+            previous_prompt_rows_range: 2..=3,
+            was_flush_at_bottom: false,
+            cursor: Some((0, 3)),
+        }
+    }
+
     // Test writers never answer the cursor-position query (see
     // `W::cursor_position`), which is exactly the terminal-didn't-reply case.
-    // Anchoring must then degrade rather than fail the whole `read_line`,
-    // and must guess the bottom row: the drift check only repairs a guess
-    // that errs high, and the newline printed first has already moved the
-    // cursor past any last-known row.
+    // Resuming after a host command is the one anchoring that still asks, and
+    // it must then degrade rather than fail the whole `read_line`, and guess
+    // the bottom row: the drift check only repairs a guess that errs high, and
+    // the newline printed first has already moved the cursor past any
+    // last-known row.
     //
     // The bytes pin #1231 as well: the hide is the first thing to leave the
     // anchor, so neither the wait for the reply nor, here, the newline
     // recovery runs with the cursor shown.
     #[test]
-    fn test_anchor_prompt_without_answer_assumes_bottom_over_last_known_row() {
+    fn resume_anchor_without_answer_assumes_bottom_over_last_known_row() {
         let mut painter = Painter::new(W::capture());
         painter.term_is_dumb = false;
         painter.terminal_size = (20, 10);
         painter.prompt_start_row.mark_verified(4);
 
-        painter.anchor_prompt(None).unwrap();
+        painter.anchor_prompt(&suspended_on_rows_2_to_3()).unwrap();
 
         assert_eq!(painter.prompt_start_row, PromptStartRow::Stale(9));
         assert_eq!(painter.stdout.captured(), b"\x1b[?25l\r\n");
     }
 
     #[test]
-    fn test_anchor_prompt_without_answer_and_no_row_assumes_bottom() {
-        let mut painter = Painter::new(W::capture());
-        painter.term_is_dumb = false;
-        painter.terminal_size = (20, 10);
-
-        painter.anchor_prompt(None).unwrap();
-
-        assert_eq!(painter.prompt_start_row, PromptStartRow::Stale(9));
-        assert_eq!(painter.stdout.captured(), b"\x1b[?25l\r\n");
-    }
-
-    #[test]
-    fn test_anchor_prompt_term_dumb_assumes_bottom_without_blank_line() {
+    fn resume_anchor_term_dumb_assumes_bottom_without_blank_line() {
         let mut painter = Painter::new(W::capture());
         painter.terminal_size = (20, 10);
         painter.term_is_dumb = true;
 
-        painter.anchor_prompt(None).unwrap();
+        painter.anchor_prompt(&suspended_on_rows_2_to_3()).unwrap();
 
         assert_eq!(painter.prompt_start_row, PromptStartRow::Stale(9));
         assert_eq!(painter.stdout.captured(), b"\x1b[?25l");
     }
 
-    /// Regression test for nushell/reedline#1231, seen across two lines.
-    ///
-    /// The exit path parks the cursor shown on the row the next prompt takes,
-    /// so the next anchor is where it goes hidden again. The hide has to be
-    /// the first byte after the exit newline, and the paint's closing Show
-    /// the only show after it, so nothing between one line and the next runs
-    /// with a bare cursor.
-    #[test]
-    fn next_anchor_hides_the_cursor_the_exit_path_left_shown() {
-        let mut p = Painter::new(W::capture());
-        p.term_is_dumb = false;
-        p.terminal_size = (20, 10);
-        p.prompt_start_row.mark_verified(0);
-        p.prompt_height = 1;
-        let lines = make_lines(TEST_PROMPT, "", "", "pwd", "");
-        let paint = |p: &mut Painter| {
-            p.repaint_buffer(
-                &TestPrompt,
-                &lines,
-                PromptEditMode::Default,
-                None,
-                false,
-                &None,
-            )
-            .expect("repaint_buffer failed");
-        };
+    /// A fresh line never asks. It settles the column with a row of spaces
+    /// and a carriage return (zsh's `PROMPT_SP`), and leaves the row to be
+    /// learned by the first paint that needs it (nushell/reedline#1231).
+    /// Without a trustworthy width, or a terminal that may not wrap, the
+    /// spaces are skipped and the row is simply taken as it is.
+    #[rstest]
+    #[case::reported_size((20, 10), false, &format!("{}\r", " ".repeat(20)), 9)]
+    #[case::unreported_size((0, 0), false, "", 23)]
+    #[case::term_dumb((20, 10), true, "", 9)]
+    fn fresh_line_defers_the_anchor(
+        #[case] size: (u16, u16),
+        #[case] dumb: bool,
+        #[case] bytes: &str,
+        #[case] guess: u16,
+    ) {
+        let mut painter = Painter::new(W::capture());
+        painter.term_is_dumb = dumb;
+        painter.prompt_start_row.mark_verified(4);
 
-        paint(&mut p);
-        p.move_cursor_to_end().expect("move_cursor_to_end failed");
-        let exit_end = p.stdout.captured().len();
+        painter
+            .initialize_prompt_position_with_size(size, None)
+            .unwrap();
+
+        assert_eq!(
+            painter.prompt_start_row,
+            PromptStartRow::Unanchored { guess }
+        );
+        assert_eq!(painter.stdout.captured(), bytes.as_bytes());
+    }
+
+    /// A painter as `read_line` leaves it before the first paint of a line.
+    fn fresh_painter(stdout: W) -> Painter {
+        let mut p = Painter::new(stdout);
+        p.term_is_dumb = false;
         p.initialize_prompt_position_with_size((20, 10), None)
             .expect("anchor failed");
-        p.prompt_start_row.mark_verified(0);
-        paint(&mut p);
+        p
+    }
 
-        let out = String::from_utf8_lossy(p.stdout.captured()).into_owned();
-        let (exit, next) = out.split_at(exit_end);
-        assert!(
-            exit.ends_with("\x1b[?25h\x1b[J\r\n"),
-            "exit path changed what it leaves the cursor as: {exit:?}"
+    fn paint_default(p: &mut Painter, lines: &PromptLines) {
+        p.repaint_buffer(
+            &TestPrompt,
+            lines,
+            PromptEditMode::Default,
+            None,
+            false,
+            &None,
+        )
+        .expect("repaint_buffer failed");
+    }
+
+    /// The first paint of a line is addressed from the cursor: no absolute
+    /// move anywhere in it, the erase starts one column in for tmux, the
+    /// right prompt is reached by column alone on a one-row prompt, and the
+    /// paint ends on the cursor with nothing to restore. What it records is
+    /// how many rows down the cursor came to rest, which turns the next
+    /// answer from the terminal into the prompt's row.
+    #[rstest]
+    // "> pwd" on one row, right prompt reached by column alone.
+    #[case::one_row("pwd", 0, "\x1b7\x1b[19GRP\x1b8", "pwd")]
+    // "> " plus 25 columns wraps once and leaves the cursor at column 7. Too
+    // wide for the right prompt, which is left out as it always has been.
+    #[case::wrapped_once(&"a".repeat(25), 1, "", &"a".repeat(25))]
+    // "> " plus 18 columns fills the row exactly: the cursor belongs on the
+    // next row's home column, put there with a newline every terminal
+    // reads the same way, and counted as one row down.
+    #[case::ends_on_the_margin(&"a".repeat(18), 1, "", &format!("{}\r\n", "a".repeat(18)))]
+    fn first_paint_is_relative_and_records_the_cursor_rows(
+        #[case] before: &str,
+        #[case] rows_below: u16,
+        #[case] right_prompt: &str,
+        #[case] tail: &str,
+    ) {
+        let mut p = fresh_painter(W::capture());
+        let anchored = p.stdout.captured().len();
+        let lines = make_lines(TEST_PROMPT, "", "RP", before, "");
+
+        paint_default(&mut p, &lines);
+
+        let out = String::from_utf8_lossy(&p.stdout.captured()[anchored..]).into_owned();
+        assert_eq!(
+            out,
+            format!("\x1b[0m\x1b[?25l\x1b[2G\x1b[J\x1b[1G> {right_prompt}{tail}\x1b[?25h")
         );
-        assert!(
-            next.starts_with("\x1b[?25l"),
-            "anchor did not hide the cursor before anything else: {next:?}"
+        assert_eq!(
+            p.prompt_start_row,
+            PromptStartRow::Deferred {
+                cursor_rows_below_start: rows_below,
+                guess: 9,
+            }
         );
-        assert!(
-            next.matches("\x1b[?25h").count() == 1 && next.ends_with("\x1b[?25h"),
-            "cursor shown between the exit newline and the end of the next paint: {next:?}"
+    }
+
+    /// A prompt that fills its row exactly leaves the wrap pending, a state
+    /// the right prompt's save and restore may or may not carry across. The
+    /// newline settles it before the buffer is printed, and a multi-row
+    /// prompt reaches its right prompt by moving up.
+    #[test]
+    fn first_paint_moves_up_to_the_right_prompt_and_settles_a_prompt_on_the_margin() {
+        let mut p = fresh_painter(W::capture());
+        let anchored = p.stdout.captured().len();
+        // Two rows: "a" then a row filled to the margin.
+        let second_row = "b".repeat(20);
+        let left = format!("a\n{second_row}");
+        let lines = make_lines(&left, "", "RP", "x", "");
+
+        paint_default(&mut p, &lines);
+
+        let out = String::from_utf8_lossy(&p.stdout.captured()[anchored..]).into_owned();
+        assert_eq!(
+            out,
+            format!(
+                "\x1b[0m\x1b[?25l\x1b[2G\x1b[J\x1b[1Ga\r\n{second_row}\x1b7\x1b[1A\x1b[19GRP\x1b8\r\nx\x1b[?25h"
+            )
         );
+        assert_eq!(
+            p.prompt_start_row,
+            PromptStartRow::Deferred {
+                cursor_rows_below_start: 2,
+                guess: 9,
+            }
+        );
+    }
+
+    /// The first paint takes the absolute path, and so asks first, whenever
+    /// it would have to save and restore around something after the cursor.
+    #[rstest]
+    #[case::text_after_the_cursor("pw", "d", "")]
+    #[case::a_hint("pwd", "", " --help")]
+    fn first_paint_with_content_after_the_cursor_asks_first(
+        #[case] before: &str,
+        #[case] after: &str,
+        #[case] hint: &str,
+    ) {
+        let mut p = fresh_painter(W::sink_with_cursor_at((0, 6)));
+        let mut lines = make_lines(TEST_PROMPT, "", "", before, after);
+        lines.hint = Cow::Borrowed(hint);
+
+        paint_default(&mut p, &lines);
+
+        assert_eq!(p.prompt_start_row, PromptStartRow::Verified(6));
+    }
+
+    /// The row is learned on the next paint from one answer, minus the rows
+    /// the first paint parked the cursor below the start. No answer keeps the
+    /// guess and keeps asking.
+    #[rstest]
+    #[case::cursor_on_the_start_row("pwd", (3, 6), 6)]
+    #[case::cursor_one_row_down(&"a".repeat(25), (7, 6), 5)]
+    fn deferred_row_resolves_from_the_next_answer(
+        #[case] before: &str,
+        #[case] cursor: (u16, u16),
+        #[case] expected: u16,
+    ) {
+        let mut p = fresh_painter(W::sink_with_cursor_at(cursor));
+        let lines = make_lines(TEST_PROMPT, "", "", before, "");
+        paint_default(&mut p, &lines);
+        assert!(p.prompt_start_row.is_deferred());
+
+        paint_default(&mut p, &lines);
+
+        assert_eq!(p.prompt_start_row, PromptStartRow::Verified(expected));
+    }
+
+    #[test]
+    fn deferred_row_without_answer_keeps_the_guess_and_stays_stale() {
+        let mut p = fresh_painter(W::capture());
+        let wrapped = "a".repeat(25);
+        let lines = make_lines(TEST_PROMPT, "", "", &wrapped, "");
+        paint_default(&mut p, &lines);
+        let first = p.stdout.captured().len();
+
+        paint_default(&mut p, &lines);
+
+        // Asked once, not twice: the guess goes straight into an absolute paint.
+        let out = String::from_utf8_lossy(&p.stdout.captured()[first..]).into_owned();
+        // The bottom-row guess leaves one row for a two-row block, so the
+        // paint scrolls one row ahead and anchors one above the bottom, as an
+        // absolute paint from a verified bottom row always has.
+        assert!(
+            out.starts_with("\x1b[0m\x1b[?25l") && out.contains("\x1b[9;1H\x1b[J"),
+            "second paint did not paint absolutely from the guess: {out:?}"
+        );
+        assert_eq!(p.prompt_start_row, PromptStartRow::Verified(8));
+    }
+
+    /// The exit path reaches a right prompt by distance while the row is
+    /// still deferred, and by row once it is known.
+    #[rstest]
+    #[case::one_row_prompt(TEST_PROMPT, "\x1b7\x1b[19GRP\x1b[0m\x1b[0m\x1b8")]
+    #[case::two_row_prompt("a\n> ", "\x1b7\x1b[1A\x1b[19GRP\x1b[0m\x1b[0m\x1b8")]
+    fn exit_reaches_a_deferred_right_prompt_by_distance(
+        #[case] left: &str,
+        #[case] right_prompt_bytes: &str,
+    ) {
+        let mut p = fresh_painter(W::capture());
+        let lines = make_lines(left, "", "RP", "pwd", "");
+        paint_default(&mut p, &lines);
+        let painted = p.stdout.captured().len();
+
+        p.move_cursor_to_end().expect("move_cursor_to_end failed");
+
+        let out = String::from_utf8_lossy(&p.stdout.captured()[painted..]).into_owned();
+        assert_eq!(out, format!("\x1b[J{right_prompt_bytes}\r\n"));
+    }
+
+    /// Suspending for a host command asks the terminal anyway; the same
+    /// answer settles a deferred row, so the range handed back is real.
+    #[test]
+    fn suspension_settles_a_deferred_row_from_its_own_query() {
+        let mut p = fresh_painter(W::sink_with_cursor_at((7, 6)));
+        let wrapped = "a".repeat(25);
+        let lines = make_lines(TEST_PROMPT, "", "", &wrapped, "");
+        paint_default(&mut p, &lines);
+
+        let state = p.state_before_suspension();
+
+        assert_eq!(p.prompt_start_row, PromptStartRow::Verified(5));
+        assert_eq!(state.previous_prompt_rows_range, 5..=7);
+    }
+
+    #[test]
+    fn invalidating_a_deferred_row_keeps_only_the_guess() {
+        let mut row = PromptStartRow::Deferred {
+            cursor_rows_below_start: 2,
+            guess: 7,
+        };
+        row.invalidate();
+        assert_eq!(row, PromptStartRow::Stale(7));
+
+        let mut row = PromptStartRow::Unanchored { guess: 9 };
+        row.invalidate();
+        assert_eq!(row, PromptStartRow::Stale(9));
+    }
+
+    /// Clearing the screen moved to the home cell, which is a row nobody has
+    /// to ask for.
+    #[test]
+    fn clearing_the_screen_anchors_at_home_without_asking() {
+        let mut p = fresh_painter(W::capture());
+        p.anchor_at_home((30, 12));
+        assert_eq!(p.prompt_start_row, PromptStartRow::Verified(0));
+        assert_eq!(p.terminal_size, (30, 12));
+    }
+
+    #[test]
+    fn snapshot_rows_shift_together() {
+        let mut snapshot = RenderSnapshot {
+            screen_width: 20,
+            screen_height: 10,
+            prompt_start_row: 9,
+            prompt_height: 1,
+            large_buffer: false,
+            prompt_str_left: String::new(),
+            prompt_indicator: String::new(),
+            before_cursor: String::new(),
+            after_cursor: String::new(),
+            first_buffer_col: 2,
+            menu_active: false,
+            menu_start_row: Some(10),
+            large_buffer_extra_rows_after_prompt: None,
+            large_buffer_offset: None,
+            right_prompt: Some(RightPromptBounds {
+                row: 9,
+                start_col: 18,
+                end_col: 20,
+            }),
+        };
+        snapshot.shift_rows(-6);
+        assert_eq!(snapshot.prompt_start_row, 3);
+        assert_eq!(snapshot.menu_start_row, Some(4));
+        assert_eq!(snapshot.right_prompt.map(|rp| rp.row), Some(3));
     }
 
     #[rstest]
@@ -2138,13 +2740,15 @@ mod tests {
         assert_eq!(anchors, vec![23]);
     }
 
-    // Covers the `initialize_prompt_position` call site. Row 60000 exceeds any
-    // real terminal, so the assertion holds whatever size is passed in.
+    // Covers the call site a new line asks from: not the anchoring, which no
+    // longer asks, but the resolve the first paint that needs the row makes.
+    // Row 60000 exceeds any real terminal, so the assertion holds whatever
+    // size is passed in.
     #[rstest]
     #[case::under_reported(80, 10)]
     // `(0, 0)` is substituted with 80x24 before the cursor is measured.
     #[case::unreported(0, 0)]
-    fn test_initialize_prompt_position_grows_to_fit_the_cursor(
+    fn test_deferred_anchor_grows_to_fit_the_cursor(
         #[case] reported_width: u16,
         #[case] reported_height: u16,
     ) {
@@ -2153,6 +2757,9 @@ mod tests {
         painter
             .initialize_prompt_position_with_size((reported_width, reported_height), None)
             .expect("initialize_prompt_position failed");
+        painter
+            .resolve_deferred_anchor()
+            .expect("resolve_deferred_anchor failed");
 
         assert_eq!(painter.screen_height(), 60001);
         assert_eq!(painter.prompt_start_row, PromptStartRow::Verified(60000));

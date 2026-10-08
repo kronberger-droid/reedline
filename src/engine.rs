@@ -2456,9 +2456,9 @@ impl Reedline {
     /// At the buffer end the text is appended, positioned past the last
     /// grapheme first: a block caret (vi normal) rests *on* it, so a plain
     /// insert would split it. Before trailing closers it goes in the way
-    /// typing it would with auto-pairs on: each closer it contains steps over
-    /// the matching one, and the closers it does not reach stay after the
-    /// cursor.
+    /// typing it would with auto-pairs on, see
+    /// [`Self::type_before_closers`]: the closers it does not reach stay
+    /// after the cursor, behind those of pairs it opened.
     fn accept_history_hint(&mut self, whole: bool) -> EventStatus {
         let Some(hinter) = self.hinter.as_ref() else {
             return EventStatus::Inapplicable;
@@ -2478,13 +2478,13 @@ impl Reedline {
         if let Some(closers) = self.trailing_auto_pair_closers().map(str::to_owned) {
             // A selection would be replaced by the edit, as at the buffer end.
             if self.editor.cursor_is_a_selection()
-                || closers_stepped_over(&full, &closers) != closers.len()
+                || !self.type_before_closers(&full, &closers).closes_them
             {
                 return EventStatus::Inapplicable;
             }
-            let left_over = &closers[closers_stepped_over(&accepted, &closers)..];
+            let after = self.type_before_closers(&accepted, &closers).after;
             self.editor.sync_edit_mode(self.edit_mode.edit_mode());
-            self.editor.replace_to_line_end(&accepted, left_over);
+            self.editor.replace_to_line_end(&accepted, &after);
             return EventStatus::Handled;
         }
 
@@ -2505,6 +2505,56 @@ impl Reedline {
         let after = &self.editor.get_buffer()[self.editor.insertion_point()..];
         let only_closers = after.chars().all(|c| auto_pairs.closing_pair(c).is_some());
         (!after.is_empty() && only_closers).then_some(after)
+    }
+
+    /// What typing `text` at the cursor would do with only `closers` after
+    /// it. Each char goes through the lookup and the
+    /// [`Highlighter::should_auto_pair`] veto a keystroke does, so an opener
+    /// in `text` inserts its closer, and a closer steps over only the one at
+    /// the cursor at that point. A `)` inside a string or closing a pair
+    /// `text` opened itself thus leaves the trailing closers alone, as long
+    /// as typing it would.
+    fn type_before_closers(&self, text: &str, closers: &str) -> TypedBeforeClosers {
+        let mut before = self.editor.get_buffer()[..self.editor.insertion_point()].to_owned();
+        let mut after = closers.to_owned();
+        let Some(auto_pairs) = self.auto_pairs.as_ref() else {
+            return TypedBeforeClosers {
+                closes_them: false,
+                after,
+            };
+        };
+        let allows = |pair, action, before: &str, after: &str| {
+            let buffer = format!("{before}{after}");
+            let context = AutoPairContext::new(&buffer, before.len(), pair, None, action);
+            self.highlighter.should_auto_pair(&context)
+        };
+
+        // Bytes at the front of `after` that are closers `text` brought in.
+        let mut opened = 0usize;
+        for ch in text.chars() {
+            // Closers before openers, as in `auto_pair_command`; a vetoed step
+            // over is a literal char, not an opener.
+            if let Some(pair) = auto_pairs
+                .closing_pair(ch)
+                .filter(|_| after.starts_with(ch))
+            {
+                if allows(pair, AutoPairAction::SkipExistingCloser, &before, &after) {
+                    after.remove(0);
+                    opened = opened.saturating_sub(ch.len_utf8());
+                }
+            } else if let Some(pair) = auto_pairs.opening_pair(ch) {
+                if allows(pair, AutoPairAction::Open, &before, &after) {
+                    after.insert(0, pair.1);
+                    opened += pair.1.len_utf8();
+                }
+            }
+            before.push(ch);
+        }
+
+        TypedBeforeClosers {
+            closes_them: after.len() == opened,
+            after,
+        }
     }
 
     /// Repaint of either the buffer or the parts for reverse history search
@@ -2893,12 +2943,9 @@ impl Reedline {
             None => buffer_to_paint,
         };
 
-        // Decided from the hint this paint looked up, never a stale one: the
-        // paint that submit makes with hints hidden must draw the closers.
-        let mut hint_replaces_closers = false;
-        let hint: String = if self.hints_active() {
+        let mut hint: String = if self.hints_active() {
             self.hinter.as_mut().map_or_else(String::new, |hinter| {
-                let hint = hinter.handle(
+                hinter.handle(
                     hinted_line,
                     cursor_position_in_buffer,
                     self.history.as_ref(),
@@ -2909,22 +2956,24 @@ impl Reedline {
                             .to_string_lossy()
                             .to_string()
                     }),
-                );
-                let Some(closers) = trailing_closers.as_deref() else {
-                    return hint;
-                };
-                let full = hinter.complete_hint();
-                hint_replaces_closers =
-                    !full.is_empty() && closers_stepped_over(&full, closers) == closers.len();
-                if hint_replaces_closers {
-                    hint
-                } else {
-                    String::new()
-                }
+                )
             })
         } else {
             String::new()
         };
+
+        // Decided from the hint this paint looked up, never a stale one: the
+        // paint that submit makes with hints hidden must draw the closers.
+        let mut hint_replaces_closers = false;
+        if let (Some(closers), Some(hinter)) = (trailing_closers.as_deref(), self.hinter.as_ref()) {
+            let full = hinter.complete_hint();
+            hint_replaces_closers = self.hints_active()
+                && !full.is_empty()
+                && self.type_before_closers(&full, closers).closes_them;
+            if !hint_replaces_closers {
+                hint.clear();
+            }
+        }
 
         // Needs to add return carriage to newlines because when not in raw mode
         // some OS don't fully return the carriage
@@ -3183,16 +3232,14 @@ impl Reedline {
     }
 }
 
-/// How much of `closers` typing `text` before them would step over, in bytes:
-/// the longest prefix of `closers` that `text` contains in order.
-fn closers_stepped_over(text: &str, closers: &str) -> usize {
-    let mut text = text.chars();
-    // Find the first closer the rest of `text` does not contain. `any`
-    // consumes `text`, so each closer must come after the one before it.
-    closers
-        .char_indices()
-        .find(|&(_, closer)| !text.any(|c| c == closer))
-        .map_or(closers.len(), |(index, _)| index)
+/// What typing some text at the cursor would do to the auto-pair closers
+/// after it, from [`Reedline::type_before_closers`].
+struct TypedBeforeClosers {
+    /// Whether the text stepped over every one of the closers.
+    closes_them: bool,
+    /// What the text leaves after the cursor: the closers of pairs it opened
+    /// and left open, innermost first, then the closers it did not reach.
+    after: String,
 }
 
 #[cfg(test)]
@@ -7953,6 +8000,151 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(rl.editor.get_buffer(), "(gs)");
+    }
+
+    /// Hints the rest of `entry` for any line `entry` starts with, the way a
+    /// history hinter does for a single history entry.
+    struct EntryHinter {
+        entry: &'static str,
+        hint: String,
+    }
+    impl Hinter for EntryHinter {
+        fn handle(&mut self, line: &str, _: usize, _: &dyn History, _: bool, _: &str) -> String {
+            self.hint = self
+                .entry
+                .strip_prefix(line)
+                .unwrap_or_default()
+                .to_string();
+            self.hint.clone()
+        }
+        fn complete_hint(&self) -> String {
+            self.hint.clone()
+        }
+        fn next_hint_token(&self) -> String {
+            crate::hinter::get_first_token(&self.hint)
+        }
+    }
+
+    /// An emacs engine pairing `()` and `""`, hinting from `entry`, after
+    /// typing `(gs` into `(gs|)`.
+    fn quote_paired_line_hinting(entry: &'static str) -> Reedline {
+        let mut rl = seam_engine(Box::<crate::Emacs>::default())
+            .with_auto_pairs(AutoPairs::new([('(', ')'), ('"', '"')]))
+            .with_hinter(Box::new(EntryHinter {
+                entry,
+                hint: String::new(),
+            }));
+        drive(&mut rl, &[ch('('), ch('g'), ch('s')]);
+        assert_eq!(rl.editor.get_buffer(), "(gs)", "setup");
+        rl
+    }
+
+    /// Accept the hint one word at a time, repainting in between so each
+    /// word is looked up for the buffer the last one left.
+    fn accept_hint_word_by_word(rl: &mut Reedline) {
+        for _ in 0..32 {
+            let status = rl
+                .handle_event(
+                    &DefaultPrompt::default(),
+                    ReedlineEvent::HistoryHintWordComplete,
+                )
+                .unwrap();
+            if matches!(status, EventStatus::Inapplicable) {
+                return;
+            }
+            rl.repaint(&DefaultPrompt::default()).unwrap();
+        }
+        panic!("hint never ran out");
+    }
+
+    // A word that opens a pair inserts its closer too, as typing it would, so
+    // a closer later in the hint, here one inside a string or closing a
+    // nested pair, does not step over the trailing one.
+    #[rstest]
+    #[case::closer_in_a_string(r#"(gs "a)b" | x)"#, r#"(gs "a)")"#)]
+    #[case::closer_of_a_nested_pair("(gs (ls) | x)", "(gs (ls))")]
+    fn hint_words_up_to_an_inner_closer_keep_the_trailing_one(
+        #[case] entry: &'static str,
+        #[case] buffer: &str,
+    ) {
+        let mut rl = quote_paired_line_hinting(entry);
+
+        for _ in 0..3 {
+            rl.handle_event(
+                &DefaultPrompt::default(),
+                ReedlineEvent::HistoryHintWordComplete,
+            )
+            .unwrap();
+            rl.repaint(&DefaultPrompt::default()).unwrap();
+        }
+
+        assert_eq!(rl.editor.get_buffer(), buffer);
+    }
+
+    // Taken one word at a time, the whole entry still comes out as it is.
+    #[rstest]
+    #[case::closer_in_a_string(r#"(gs "a)b" | x)"#)]
+    #[case::closer_of_a_nested_pair("(gs (ls) | x)")]
+    fn hint_accepted_word_by_word_gives_the_entry(#[case] entry: &'static str) {
+        let mut rl = quote_paired_line_hinting(entry);
+
+        accept_hint_word_by_word(&mut rl);
+
+        assert_eq!(rl.editor.get_buffer(), entry);
+    }
+
+    #[test]
+    fn hint_word_that_opens_a_pair_inserts_its_closer() {
+        let mut rl = quote_paired_line_hinting(r#"(gs "a)b" | x)"#);
+
+        rl.handle_event(
+            &DefaultPrompt::default(),
+            ReedlineEvent::HistoryHintWordComplete,
+        )
+        .unwrap();
+
+        assert_eq!(
+            (rl.editor.get_buffer(), rl.editor.insertion_point()),
+            (r#"(gs "")"#, 5)
+        );
+    }
+
+    // The only `)` in this entry sits inside a string, so typing it out
+    // would leave the trailing pair open, and accepting it would drop it.
+    #[test]
+    fn hint_whose_only_closer_is_in_a_string_is_not_shown() {
+        let mut rl = quote_paired_line_hinting(r#"(gs "a)""#);
+
+        let status = rl
+            .handle_event(
+                &DefaultPrompt::default(),
+                ReedlineEvent::HistoryHintComplete,
+            )
+            .unwrap();
+
+        assert!(matches!(status, EventStatus::Inapplicable));
+        assert_eq!(rl.editor.get_buffer(), "(gs)");
+    }
+
+    // The hint goes through the same veto a keystroke does. One that refuses
+    // every step over makes a typed `)` a literal, so the hint would leave
+    // the trailing pair open.
+    #[test]
+    fn hint_respects_the_highlighter_veto_on_stepping_over() {
+        let (rl, _) = paired_line_with_hint("tat).branch");
+        let mut rl = rl.with_highlighter(Box::new(VetoActionHighlighter(
+            AutoPairAction::SkipExistingCloser,
+        )));
+
+        let status = rl
+            .handle_event(
+                &DefaultPrompt::default(),
+                ReedlineEvent::HistoryHintComplete,
+            )
+            .unwrap();
+
+        assert!(matches!(status, EventStatus::Inapplicable));
         assert_eq!(rl.editor.get_buffer(), "(gs)");
     }
 

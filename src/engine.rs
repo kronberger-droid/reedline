@@ -8096,6 +8096,74 @@ mod tests {
         assert_eq!(rl.editor.get_buffer(), entry);
     }
 
+    /// An emacs engine with nushell's six default pairs, hinting from
+    /// `entry`, after typing `typed` with pairing on.
+    fn six_paired_line_hinting(typed: &str, entry: &'static str) -> Reedline {
+        let mut rl = seam_engine(Box::<crate::Emacs>::default())
+            .with_auto_pairs(AutoPairs::new([
+                ('(', ')'),
+                ('[', ']'),
+                ('{', '}'),
+                ('"', '"'),
+                ('\'', '\''),
+                ('`', '`'),
+            ]))
+            .with_hinter(Box::new(EntryHinter {
+                entry,
+                hint: String::new(),
+            }));
+        let keys: Vec<_> = typed.chars().map(ch).collect();
+        drive(&mut rl, &keys);
+        rl
+    }
+
+    // Closers inside interpolation, a record, and a string inside the
+    // interpolation all line up with the trailing ones, whole or word by word.
+    #[rstest]
+    #[case::array_in_interpolation(r#"echo $"([1"#, r#"echo $"([1 2] | length)""#)]
+    #[case::record_in_interpolation(r#"echo $"([{x: 1"#, r#"echo $"([{x: 1, y: 2}] | length)""#)]
+    #[case::fake_closers_in_a_nested_string(r#"echo $"(["#, r#"echo $"([")]} ", 1] | length)""#)]
+    fn hint_through_interpolation_gives_the_entry(
+        #[case] typed: &str,
+        #[case] entry: &'static str,
+        #[values(true, false)] whole: bool,
+    ) {
+        let mut rl = six_paired_line_hinting(typed, entry);
+        assert!(
+            rl.trailing_auto_pair_closers().is_some(),
+            "setup: {:?}",
+            rl.editor.get_buffer()
+        );
+
+        if whole {
+            rl.handle_event(
+                &DefaultPrompt::default(),
+                ReedlineEvent::HistoryHintComplete,
+            )
+            .unwrap();
+        } else {
+            accept_hint_word_by_word(&mut rl);
+        }
+
+        assert_eq!(rl.editor.get_buffer(), entry);
+    }
+
+    // `}` cannot close the `[` the trailing `]` belongs to.
+    #[test]
+    fn hint_with_a_mismatched_closer_is_not_shown() {
+        let mut rl = six_paired_line_hinting(r#"echo $"([1"#, r#"echo $"([1} | length)""#);
+
+        let status = rl
+            .handle_event(
+                &DefaultPrompt::default(),
+                ReedlineEvent::HistoryHintComplete,
+            )
+            .unwrap();
+
+        assert!(matches!(status, EventStatus::Inapplicable));
+        assert_eq!(rl.editor.get_buffer(), r#"echo $"([1])""#);
+    }
+
     #[test]
     fn hint_word_that_opens_a_pair_inserts_its_closer() {
         let mut rl = quote_paired_line_hinting(r#"(gs "a)b" | x)"#);

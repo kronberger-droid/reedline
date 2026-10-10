@@ -197,10 +197,7 @@ pub struct Reedline {
     // Completions owed to a menu activation the completer could not answer in time
     deferred_menu_completion: Option<DeferredMenuCompletion>,
 
-    // Optional host hook that intercepts a lone `PasteSystem` paste
-    // (see `crate::PasteInterceptor`). `PasteSystem` only exists under
-    // `system_clipboard`, so the hook is gated on the same feature.
-    #[cfg(feature = "system_clipboard")]
+    // Optional host hook that intercepts pastes (see `crate::PasteInterceptor`).
     paste_interceptor: Option<Arc<dyn crate::PasteInterceptor>>,
 
     // Optional host hook that classifies a rapid key-event stream as a paste
@@ -529,7 +526,6 @@ impl Reedline {
             partial_completions: false,
             persistent_menus: false,
             deferred_menu_completion: None,
-            #[cfg(feature = "system_clipboard")]
             paste_interceptor: None,
             paste_burst: None,
             highlighter: buffer_highlighter,
@@ -668,16 +664,23 @@ impl Reedline {
         self
     }
 
-    /// Install a paste interceptor. When set, a lone
-    /// `EditCommand::PasteSystem` (Ctrl+Shift+V by default) calls
-    /// [`PasteInterceptor::on_paste`](crate::PasteInterceptor::on_paste)
-    /// instead of the default clipboard-read-and-insert, and reedline inserts
-    /// whatever [`PasteAction`](crate::PasteAction) the hook returns. Requires
-    /// the `system_clipboard` feature, which is what defines `PasteSystem`.
-    #[cfg(feature = "system_clipboard")]
+    /// Install a paste interceptor. When set, a bracketed paste goes through
+    /// [`PasteInterceptor::on_terminal_paste`](crate::PasteInterceptor::on_terminal_paste)
+    /// and, under the `system_clipboard` feature, a lone
+    /// `EditCommand::PasteSystem` (Ctrl+Shift+V by default) through
+    /// [`PasteInterceptor::on_system_paste`](crate::PasteInterceptor::on_system_paste).
+    /// Reedline inserts whatever [`PasteAction`](crate::PasteAction) the hook
+    /// returns.
     #[must_use]
     pub fn with_paste_interceptor(mut self, interceptor: Arc<dyn crate::PasteInterceptor>) -> Self {
         self.paste_interceptor = Some(interceptor);
+        self
+    }
+
+    /// Remove an installed paste interceptor, so pastes go in as they arrive.
+    #[must_use]
+    pub fn disable_paste_interceptor(mut self) -> Self {
+        self.paste_interceptor = None;
         self
     }
 
@@ -690,6 +693,14 @@ impl Reedline {
     #[must_use]
     pub fn with_paste_burst(mut self, hook: Arc<dyn crate::PasteBurstHook>) -> Self {
         self.paste_burst = Some(hook);
+        self
+    }
+
+    /// Remove an installed paste-burst hook, so the read loop behaves as if
+    /// none had been set.
+    #[must_use]
+    pub fn disable_paste_burst(mut self) -> Self {
+        self.paste_burst = None;
         self
     }
 
@@ -1627,6 +1638,10 @@ impl Reedline {
                     }) => {
                         coalesced.push('\t');
                     }
+                    // A bracketed paste drained along is pasted text too.
+                    Event::Paste(body) => {
+                        coalesced.push_str(&crate::edit_mode::normalize_paste(body));
+                    }
                     Event::Resize(x, y) => resize = Some((*x, *y)),
                     // Release events and any other keys are paste artifacts here.
                     _ => {}
@@ -1643,6 +1658,19 @@ impl Reedline {
         } else {
             let mut edits = vec![];
             for event in events {
+                // A bracketed paste goes to an installed interceptor here,
+                // before the edit modes parse it, so it is caught whatever
+                // else shares its batch. Not while it is a search query
+                // though: a placeholder would be searched for, and nothing
+                // expands it, since that text is never submitted as a line.
+                if let (Event::Paste(body), Some(interceptor)) = (&event, &self.paste_interceptor) {
+                    if self.input_mode != InputMode::HistorySearch && !self.query_menu_open() {
+                        let action =
+                            interceptor.on_terminal_paste(&crate::edit_mode::normalize_paste(body));
+                        edits.extend(action.into_edit());
+                        continue;
+                    }
+                }
                 // Reclassify a newline key (bare `Enter`, or `Ctrl-J` for a raw
                 // LF) that the oracle judges paste-embedded into a newline even
                 // when a full burst was NOT detected (a short fast paste, e.g.
@@ -2112,22 +2140,26 @@ impl Reedline {
                 // Intercept a lone `PasteSystem` when a paste interceptor
                 // is installed. The hook reads the clipboard itself and decides
                 // what to insert (a reference placeholder, the raw text, or
-                // nothing) — bypassing the default clipboard-read-and-insert.
+                // nothing), or returns `None` for the default clipboard read.
                 // Only a lone `PasteSystem` command is intercepted; any other
                 // edit (or a compound batch) falls through to the normal path
-                // unchanged. `PasteSystem` only exists under `system_clipboard`,
-                // so gate the whole interception on that feature. The text the
-                // hook returns is run as an ordinary `InsertString` through the
-                // rest of this arm, so an open menu sees the edit exactly as it
-                // would for a plain `PasteSystem`; a `Noop` changes nothing and
-                // is done here.
+                // unchanged. `PasteSystem` only exists under `system_clipboard`.
+                // The text the hook returns is run as an ordinary `InsertString`
+                // through the rest of this arm, so an open menu sees the edit
+                // exactly as it would for a plain `PasteSystem`; a `Noop`
+                // changes nothing and is done here.
                 #[cfg(feature = "system_clipboard")]
                 let commands = match (commands.as_slice(), self.paste_interceptor.clone()) {
-                    ([EditCommand::PasteSystem], Some(interceptor)) => match interceptor.on_paste()
-                    {
-                        crate::PasteAction::InsertText(s) => vec![EditCommand::InsertString(s)],
-                        crate::PasteAction::Noop => return Ok(EventStatus::Handled),
-                    },
+                    ([EditCommand::PasteSystem], Some(interceptor)) => {
+                        match interceptor
+                            .on_system_paste()
+                            .map(crate::PasteAction::into_edit)
+                        {
+                            Some(Some(edit)) => vec![edit],
+                            Some(None) => return Ok(EventStatus::Handled),
+                            None => commands,
+                        }
+                    }
                     _ => commands,
                 };
 
@@ -2606,16 +2638,20 @@ impl Reedline {
         status
     }
 
+    /// Whether an active menu in `Diff` mode takes what is typed as its query.
+    fn query_menu_open(&self) -> bool {
+        self.menus.iter().any(|menu| {
+            menu.is_active()
+                && menu.settings().effective_input_mode() == crate::menu::InputMode::Diff
+        })
+    }
+
     fn auto_pair_command(&self, command: &EditCommand) -> Option<EditCommand> {
         let auto_pairs = self.auto_pairs.as_ref()?;
 
         // A menu in `Diff` mode reads what is typed after it opened as its
         // query, not as code, so a pair would end up in the search.
-        let query_menu_open = self.menus.iter().any(|menu| {
-            menu.is_active()
-                && menu.settings().effective_input_mode() == crate::menu::InputMode::Diff
-        });
-        if query_menu_open {
+        if self.query_menu_open() {
             return None;
         }
 
@@ -3426,7 +3462,6 @@ impl Reedline {
         // A menu that let the submit through (no suggestions to accept) must
         // not stay active into the next line's editing.
         self.deactivate_menus();
-        #[cfg_attr(not(feature = "system_clipboard"), allow(unused_mut))]
         let mut buffer = self.editor.get_buffer().to_string();
         // Let an installed paste interceptor replace the line at submit (e.g.
         // expand paste-reference placeholders — the compact form is only for
@@ -3438,7 +3473,6 @@ impl Reedline {
         // cannot render them. The `and_then` yields an owned `Option<String>`,
         // releasing the immutable borrow of `self.paste_interceptor` before the
         // `&mut self` `run_edit_commands`.
-        #[cfg(feature = "system_clipboard")]
         if let Some(expanded) = self
             .paste_interceptor
             .as_ref()
@@ -4495,19 +4529,33 @@ mod tests {
         }
     }
 
-    // Stub paste interceptor: records whether `on_paste` fired and returns a
-    // fixed action, so the opt-in interception path can be exercised headlessly.
-    #[cfg(feature = "system_clipboard")]
+    // Stub paste interceptor: records whether `on_system_paste` fired and what text
+    // `on_terminal_paste` got, and returns a fixed action from both, so the
+    // opt-in interception paths can be exercised headlessly.
     struct StubInterceptor {
         paste_calls: std::sync::atomic::AtomicUsize,
+        terminal_text: std::sync::Mutex<Option<String>>,
         action: crate::PasteAction,
         expand: Option<String>,
     }
-    #[cfg(feature = "system_clipboard")]
+    impl StubInterceptor {
+        fn new(action: crate::PasteAction, expand: Option<String>) -> Self {
+            Self {
+                paste_calls: std::sync::atomic::AtomicUsize::new(0),
+                terminal_text: std::sync::Mutex::new(None),
+                action,
+                expand,
+            }
+        }
+    }
     impl crate::PasteInterceptor for StubInterceptor {
-        fn on_paste(&self) -> crate::PasteAction {
+        fn on_system_paste(&self) -> Option<crate::PasteAction> {
             self.paste_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(self.action.clone())
+        }
+        fn on_terminal_paste(&self, text: &str) -> crate::PasteAction {
+            *self.terminal_text.lock().unwrap() = Some(text.to_owned());
             self.action.clone()
         }
         fn expand_on_submit(&self, _buffer: &str) -> Option<String> {
@@ -4520,22 +4568,138 @@ mod tests {
         // The two hooks are strictly opt-in: a freshly built engine carries
         // neither, so the read loop and edit dispatch behave exactly as before.
         let rl = Reedline::create();
-        #[cfg(feature = "system_clipboard")]
         assert!(rl.paste_interceptor.is_none());
         assert!(rl.paste_burst.is_none());
+    }
+
+    #[test]
+    fn paste_hooks_can_be_disabled_again() {
+        // A host that rebuilds its editor from config on every prompt needs a
+        // way back to no hook once an option is turned off.
+        let rl = Reedline::create()
+            .with_paste_interceptor(Arc::new(StubInterceptor::new(
+                crate::PasteAction::Noop,
+                None,
+            )))
+            .with_paste_burst(Arc::new(StubBurst {
+                enter_newline: false,
+                active: false,
+            }))
+            .disable_paste_interceptor()
+            .disable_paste_burst();
+        assert!(rl.paste_interceptor.is_none());
+        assert!(rl.paste_burst.is_none());
+    }
+
+    #[test]
+    fn terminal_paste_goes_through_the_interceptor() {
+        // A bracketed paste reaches `on_terminal_paste` with its line endings
+        // normalized, even when it shares its batch with typed keys, and the
+        // returned text is what lands in the buffer.
+        let interceptor = Arc::new(StubInterceptor::new(
+            crate::PasteAction::InsertText("[ref]".into()),
+            None,
+        ));
+        let mut rl =
+            seam_engine(Box::<crate::Emacs>::default()).with_paste_interceptor(interceptor.clone());
+        let prompt = DefaultPrompt::default();
+        let _ = rl
+            .process_input_batch(
+                &prompt,
+                vec![Event::Key(ch('a')), Event::Paste("x\r\ny".into())],
+            )
+            .expect("batch ok");
+        assert_eq!(
+            interceptor.terminal_text.lock().unwrap().as_deref(),
+            Some("x\ny")
+        );
+        assert_eq!(rl.editor.get_buffer(), "a[ref]");
+    }
+
+    #[rstest]
+    #[case::noop(Some(crate::PasteAction::Noop), "")]
+    #[case::default_impl(None, "x\ny")]
+    fn terminal_paste_takes_the_interceptors_action(
+        #[case] action: Option<crate::PasteAction>,
+        #[case] expected: &str,
+    ) {
+        // `Noop` inserts nothing, and an interceptor that leaves
+        // `on_terminal_paste` to its default inserts the paste as without one.
+        struct DefaultsOnly;
+        impl crate::PasteInterceptor for DefaultsOnly {}
+        let interceptor: Arc<dyn crate::PasteInterceptor> = match action {
+            Some(action) => Arc::new(StubInterceptor::new(action, None)),
+            None => Arc::new(DefaultsOnly),
+        };
+        let mut rl =
+            seam_engine(Box::<crate::Emacs>::default()).with_paste_interceptor(interceptor);
+        let prompt = DefaultPrompt::default();
+        let _ = rl
+            .process_input_batch(&prompt, vec![Event::Paste("x\r\ny".into())])
+            .expect("batch ok");
+        assert_eq!(rl.editor.get_buffer(), expected);
+    }
+
+    // A paste into a search query is left alone: the query is never submitted,
+    // so a placeholder there would be searched for and never expanded.
+    #[rstest]
+    #[case::history_search(false)]
+    #[case::diff_menu(true)]
+    fn terminal_paste_into_a_query_skips_the_interceptor(#[case] menu: bool) {
+        let interceptor = Arc::new(StubInterceptor::new(
+            crate::PasteAction::InsertText("[ref]".into()),
+            None,
+        ));
+        let mut rl = seam_engine(Box::<crate::Emacs>::default())
+            .with_menu(ReedlineMenu::HistoryMenu(Box::new(
+                ListMenu::default()
+                    .with_name("history_menu")
+                    .with_input_mode(crate::InputMode::Diff),
+            )))
+            .with_paste_interceptor(interceptor.clone());
+        let prompt = DefaultPrompt::default();
+        if menu {
+            rl.handle_event(&prompt, ReedlineEvent::Menu("history_menu".into()))
+                .expect("menu opens");
+            assert!(menu_is_active(&rl), "setup: menu is open");
+        } else {
+            rl.enter_history_search();
+        }
+        let _ = rl
+            .process_input_batch(&prompt, vec![Event::Paste("abc".into())])
+            .expect("batch ok");
+        assert!(interceptor.terminal_text.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn paste_burst_batch_keeps_a_bracketed_paste() {
+        // A bracketed paste drained into a burst batch is part of the pasted
+        // text, not an artifact to drop.
+        let mut rl =
+            seam_engine(Box::<crate::Emacs>::default()).with_paste_burst(Arc::new(StubBurst {
+                enter_newline: true,
+                active: true,
+            }));
+        let prompt = DefaultPrompt::default();
+        let _ = rl
+            .process_input_batch(
+                &prompt,
+                vec![Event::Key(ch('a')), Event::Paste("x\r\ny".into())],
+            )
+            .expect("batch ok");
+        assert_eq!(rl.editor.get_buffer(), "ax\ny");
     }
 
     #[cfg(feature = "system_clipboard")]
     #[test]
     fn with_paste_interceptor_installs_and_intercepts() {
         // Installing an interceptor makes a bare `PasteSystem` edit call
-        // `on_paste` and insert the returned text instead of reading the OS
+        // `on_system_paste` and insert the returned text instead of reading the OS
         // clipboard.
-        let interceptor = Arc::new(StubInterceptor {
-            paste_calls: std::sync::atomic::AtomicUsize::new(0),
-            action: crate::PasteAction::InsertText("XY".into()),
-            expand: None,
-        });
+        let interceptor = Arc::new(StubInterceptor::new(
+            crate::PasteAction::InsertText("XY".into()),
+            None,
+        ));
         let mut rl =
             seam_engine(Box::<crate::Emacs>::default()).with_paste_interceptor(interceptor.clone());
         assert!(rl.paste_interceptor.is_some());
@@ -4556,11 +4720,7 @@ mod tests {
     #[test]
     fn paste_interceptor_noop_inserts_nothing() {
         // A `Noop` action fires the hook but leaves the buffer untouched.
-        let interceptor = Arc::new(StubInterceptor {
-            paste_calls: std::sync::atomic::AtomicUsize::new(0),
-            action: crate::PasteAction::Noop,
-            expand: None,
-        });
+        let interceptor = Arc::new(StubInterceptor::new(crate::PasteAction::Noop, None));
         let mut rl =
             seam_engine(Box::<crate::Emacs>::default()).with_paste_interceptor(interceptor.clone());
         let prompt = DefaultPrompt::default();
@@ -4575,17 +4735,15 @@ mod tests {
         assert_eq!(rl.editor.get_buffer(), "");
     }
 
-    #[cfg(feature = "system_clipboard")]
     #[test]
     fn paste_interceptor_expands_on_submit() {
         // On submit, an installed interceptor may replace the buffer (compact
         // placeholder -> full text); the replacement is what `Signal::Success`
         // returns.
-        let interceptor = Arc::new(StubInterceptor {
-            paste_calls: std::sync::atomic::AtomicUsize::new(0),
-            action: crate::PasteAction::Noop,
-            expand: Some("expanded text".into()),
-        });
+        let interceptor = Arc::new(StubInterceptor::new(
+            crate::PasteAction::Noop,
+            Some("expanded text".into()),
+        ));
         let mut rl =
             seam_engine(Box::<crate::Emacs>::default()).with_paste_interceptor(interceptor);
         rl.run_edit_commands(&[EditCommand::InsertString("[ref #1]".into())]);
@@ -4947,11 +5105,10 @@ mod tests {
                 .len()
         }
 
-        let interceptor = Arc::new(StubInterceptor {
-            paste_calls: std::sync::atomic::AtomicUsize::new(0),
-            action: crate::PasteAction::InsertText("r".into()),
-            expand: None,
-        });
+        let interceptor = Arc::new(StubInterceptor::new(
+            crate::PasteAction::InsertText("r".into()),
+            None,
+        ));
         let completer = Box::new(DefaultCompleter::new_with_wordlen(
             vec![
                 String::from("carpet"),

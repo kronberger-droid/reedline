@@ -1,27 +1,28 @@
-// Intercept system pastes: show a long paste as a compact placeholder while
+// Intercept pastes: show a long paste as a compact placeholder while
 // composing, and expand it back to the full text on submit.
 // cargo run --example paste_interceptor --features system_clipboard
 //
-// Without an interceptor, `EditCommand::PasteSystem` makes reedline read the
-// clipboard and insert the text verbatim, which floods the composer when the
-// clipboard holds a whole file. A `PasteInterceptor` hands that decision to the
-// host: `on_paste` reads the clipboard itself and returns what (if anything)
-// reedline should insert, and `expand_on_submit` may replace the buffer when
-// the line is submitted.
+// Without an interceptor, reedline inserts a paste verbatim, which floods the
+// composer when the clipboard holds a whole file. A `PasteInterceptor` hands
+// that decision to the host: `on_terminal_paste` gets the text of a bracketed
+// paste, `on_system_paste` reads the clipboard itself for `EditCommand::PasteSystem`,
+// both return what (if anything) reedline should insert, and
+// `expand_on_submit` may replace the buffer when the line is submitted.
 //
-// Note the keybinding below. By default `PasteSystem` is only bound to
-// Ctrl+Shift+V, which is also the paste shortcut of most terminals: the
-// terminal consumes it and injects the clipboard as ordinary key events, so the
-// binding is never reached (on Windows this is what tears a multi-line paste
-// into one submitted line per line). A host installing an interceptor will
-// therefore usually want to bind `PasteSystem` to a key the terminal does not
-// take; this example uses Ctrl+V. Handling the terminal-injected paste instead
-// is a different problem — see the `paste_burst` example.
+// The example turns bracketed paste on, so the terminal's own paste shortcut
+// arrives as one paste and goes through `on_terminal_paste`. By default
+// `PasteSystem` is only bound to Ctrl+Shift+V, which is also the paste shortcut
+// of most terminals, so the terminal takes it before reedline sees it. The
+// example binds `PasteSystem` to Ctrl+V as well, which the terminal leaves
+// alone. A terminal without bracketed paste injects the clipboard as ordinary
+// key events instead, which is a different problem: see the `paste_burst`
+// example.
 //
 // How to try it:
 //   1. Copy three or more lines of text to the system clipboard.
-//   2. Press Ctrl+V at the prompt. The line shows `[Pasted text #1 +5 lines]`
-//      instead of the five pasted lines; the real text is stashed in the host.
+//   2. Paste with the terminal's shortcut, or press Ctrl+V. The line shows
+//      `[Pasted text #1 +5 lines]` instead of the five pasted lines; the real
+//      text is stashed in the host.
 //   3. Type some text around the placeholder, then press Enter. The submitted
 //      line, and the buffer handed back in `Signal::Success`, contain the full
 //      pasted text with the placeholder replaced.
@@ -58,17 +59,10 @@ struct PlaceholderInterceptor {
     stash: Mutex<Vec<(String, String)>>,
 }
 
-impl PasteInterceptor for PlaceholderInterceptor {
-    fn on_paste(&self) -> PasteAction {
-        // Reedline does not read the clipboard once an interceptor is
-        // installed. Reading it here is what lets a host inspect the raw
-        // payload before deciding what the line buffer should show.
-        let text = match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
-            Ok(text) if !text.is_empty() => text,
-            // Empty clipboard or a read error: insert nothing.
-            _ => return PasteAction::Noop,
-        };
-
+impl PlaceholderInterceptor {
+    /// Stash a long paste and hand back its placeholder; a short one goes in
+    /// as it is, since there is nothing worth hiding.
+    fn collapse(&self, text: String) -> PasteAction {
         let lines = text.lines().count();
         if lines < PLACEHOLDER_MIN_LINES {
             return PasteAction::InsertText(text);
@@ -78,6 +72,25 @@ impl PasteInterceptor for PlaceholderInterceptor {
         let placeholder = format!("[Pasted text #{} +{} lines]", stash.len() + 1, lines);
         stash.push((placeholder.clone(), text));
         PasteAction::InsertText(placeholder)
+    }
+}
+
+impl PasteInterceptor for PlaceholderInterceptor {
+    fn on_system_paste(&self) -> Option<PasteAction> {
+        // Returning `Some` takes the clipboard read over from reedline.
+        // Reading it here is what lets a host inspect the raw payload before
+        // deciding what the line buffer should show.
+        let text = match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+            Ok(text) if !text.is_empty() => text,
+            // Empty clipboard or a read error: insert nothing.
+            _ => return Some(PasteAction::Noop),
+        };
+        Some(self.collapse(text))
+    }
+
+    fn on_terminal_paste(&self, text: &str) -> PasteAction {
+        // The terminal's own paste shortcut, with bracketed paste on.
+        self.collapse(text.to_owned())
     }
 
     fn expand_on_submit(&self, buffer: &str) -> Option<String> {
@@ -99,7 +112,7 @@ impl PasteInterceptor for PlaceholderInterceptor {
 }
 
 fn main() -> io::Result<()> {
-    println!("Copy a few lines of text, then press Ctrl+V at the prompt.");
+    println!("Copy a few lines of text, then paste them or press Ctrl+V at the prompt.");
     println!("Pastes of {PLACEHOLDER_MIN_LINES} lines or more are shown as a placeholder while");
     println!("you compose, and expand to the full text when you press Enter.");
     println!("Abort with Ctrl-C or Ctrl-D.");
@@ -110,6 +123,7 @@ fn main() -> io::Result<()> {
     let interceptor = Arc::new(PlaceholderInterceptor::default());
     let mut line_editor = Reedline::create()
         .with_edit_mode(Box::new(Emacs::new(keybindings)))
+        .use_bracketed_paste(true)
         .with_paste_interceptor(interceptor);
     let prompt = DefaultPrompt::default();
 

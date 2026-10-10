@@ -42,10 +42,15 @@ fn parse_non_key_event(event: Event) -> ReedlineEvent {
         Event::Resize(width, height) => ReedlineEvent::Resize(width, height),
         Event::FocusGained => ReedlineEvent::None,
         Event::FocusLost => ReedlineEvent::None,
-        Event::Paste(body) => ReedlineEvent::Edit(vec![EditCommand::InsertString(
-            body.replace("\r\n", "\n").replace('\r', "\n"),
-        )]),
+        Event::Paste(body) => {
+            ReedlineEvent::Edit(vec![EditCommand::InsertString(normalize_paste(&body))])
+        }
     }
+}
+
+/// The text of a bracketed paste with its line endings turned into `\n`.
+pub(crate) fn normalize_paste(body: &str) -> String {
+    body.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// A bare or shifted keypress — the chords that act as editing commands in a

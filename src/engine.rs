@@ -8064,6 +8064,7 @@ mod tests {
     #[rstest]
     #[case::closer_in_a_string(r#"(gs "a)b" | x)"#, r#"(gs "a)")"#)]
     #[case::closer_of_a_nested_pair("(gs (ls) | x)", "(gs (ls))")]
+    #[case::string_of_the_closer(r#"(gs ")")"#, r#"(gs ")")"#)]
     fn hint_words_up_to_an_inner_closer_keep_the_trailing_one(
         #[case] entry: &'static str,
         #[case] buffer: &str,
@@ -8086,6 +8087,7 @@ mod tests {
     #[rstest]
     #[case::closer_in_a_string(r#"(gs "a)b" | x)"#)]
     #[case::closer_of_a_nested_pair("(gs (ls) | x)")]
+    #[case::string_of_the_closer(r#"(gs ")")"#)]
     fn hint_accepted_word_by_word_gives_the_entry(#[case] entry: &'static str) {
         let mut rl = quote_paired_line_hinting(entry);
 

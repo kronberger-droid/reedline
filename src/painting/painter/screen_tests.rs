@@ -139,6 +139,39 @@ impl Session {
         self.painter.screen_to_buffer_offset(&snapshot, column, row)
     }
 
+    /// The painter's half of a buffer editor round trip, as `open_editor`
+    /// does it: record the state, let the editor have the tty, here
+    /// `editor_output` written past the painter, then re-anchor from the
+    /// recorded state. The engine repaints the edited buffer after; a test
+    /// does that with [`Session::paint`].
+    fn run_editor(&mut self, editor_output: &[u8]) {
+        let suspended = self.painter.state_before_suspension();
+        self.painter.invalidate_prompt_start_row();
+        self.host_output(editor_output);
+        let size = self.painter.terminal_size;
+        self.painter
+            .initialize_prompt_position_with_size(size, Some(&suspended))
+            .expect("initialize_prompt_position failed");
+    }
+
+    /// Submit what was painted last: the engine's exit paint, after which
+    /// the host has the terminal below the input.
+    fn submit(&mut self) {
+        self.painter
+            .move_cursor_to_end()
+            .expect("move_cursor_to_end failed");
+        self.screen.sync(self.painter.stdout.captured());
+    }
+
+    /// The next `read_line` after a submit: a fresh prompt, no state to
+    /// re-use.
+    fn next_prompt(&mut self) {
+        let size = self.painter.terminal_size;
+        self.painter
+            .initialize_prompt_position_with_size(size, None)
+            .expect("initialize_prompt_position failed");
+    }
+
     /// Commit `messages` above the prompt block, as the external printer
     /// does. The engine repaints right after; a test does that with
     /// [`Session::paint`].
@@ -370,4 +403,128 @@ fn large_buffer_of_one_wrapped_line_stays_on_screen() {
     }
     assert_eq!(session.screen.row(4), "xx");
     assert_eq!(session.screen.cursor(), (2, 4));
+}
+
+// Buffer editor round trips: the painter records its state, the editor has
+// the tty, and the prompt is re-anchored from that state. An editor that left
+// the main screen alone gets the old rows back; one that printed gets a fresh
+// prompt below its output, the old one left as the record. #1106, #1196 and
+// #824 (nushell#13240) were each a prompt left behind on that path.
+
+const QUIET_EDITOR: &[u8] = b"";
+/// What vim or nano leave on the main screen: an alternate screen, entered
+/// and left again.
+const ALTERNATE_SCREEN_EDITOR: &[u8] = b"\x1b[?1049h\x1b[2J\x1b[Hediting\x1b[?1049l";
+
+/// Rows holding a prompt, to catch a copy left above the live one.
+fn prompt_rows(session: &Session) -> usize {
+    session
+        .screen
+        .rows()
+        .iter()
+        .filter(|row| row.starts_with("> "))
+        .count()
+}
+
+// #1106: an editor that wrote nothing used to get a new prompt a row below,
+// under the old line, since the cursor sat past the buffer when re-anchoring.
+#[test]
+fn quiet_editor_redraws_the_prompt_in_place() {
+    let mut session = Session::after_output(30, 8, &["out"]);
+    let prompt = FixedPrompt::new("> ", "");
+    session.paint(&prompt, "echo hello", "");
+
+    session.run_editor(QUIET_EDITOR);
+    session.paint(&prompt, "echo hello world", "");
+
+    assert_eq!(
+        session.screen.rows()[..3],
+        ["out", "> echo hello world", ""]
+    );
+    assert_eq!(prompt_rows(&session), 1);
+}
+
+// #1196: on the bottom row the old range alone cannot tell a quiet editor from
+// one that scrolled, so the unmoved cursor decides. Quiet means in place.
+#[test]
+fn quiet_editor_redraws_a_bottom_row_prompt_in_place() {
+    let mut session = Session::after_output(30, 6, &["1", "2", "3", "4", "5"]);
+    let prompt = FixedPrompt::new("> ", "");
+    session.paint(&prompt, "echo hello", "");
+
+    session.run_editor(QUIET_EDITOR);
+    session.paint(&prompt, "echo hello world", "");
+
+    assert_eq!(session.screen.row(4), "5");
+    assert_eq!(session.screen.row(5), "> echo hello world");
+    assert_eq!(prompt_rows(&session), 1);
+    assert_eq!(session.screen.scrolled(), 0);
+}
+
+// Leaving the alternate screen puts the cursor back on the cell it left, so
+// the round trip reads as quiet, on the bottom row too.
+#[test]
+fn alternate_screen_editor_redraws_a_bottom_row_prompt_in_place() {
+    let mut session = Session::after_output(30, 6, &["1", "2", "3", "4", "5"]);
+    let prompt = FixedPrompt::new("> ", "");
+    session.paint(&prompt, "echo hello", "");
+
+    session.run_editor(ALTERNATE_SCREEN_EDITOR);
+    session.paint(&prompt, "echo hello world", "");
+
+    assert_eq!(session.screen.row(5), "> echo hello world");
+    assert_eq!(prompt_rows(&session), 1);
+    assert!(!session.screen.rows().iter().any(|row| row == "editing"));
+}
+
+// An editor that printed on the main screen scrolled it: its output and the
+// old prompt stay as the record, and the edited buffer gets a new prompt.
+// The output ends mid-row on the old prompt's bottom row, so re-using that
+// row would paint over it.
+#[test]
+fn editor_that_printed_keeps_its_output_above_a_new_prompt() {
+    let mut session = Session::after_output(30, 6, &["1", "2", "3", "4", "5"]);
+    let prompt = FixedPrompt::new("> ", "");
+    session.paint(&prompt, "echo hello", "");
+
+    session.run_editor(b"\r\nediting...");
+    session.paint(&prompt, "echo edited", "");
+
+    assert_eq!(
+        session.screen.rows()[3..],
+        ["> echo hello", "editing...", "> echo edited"]
+    );
+}
+
+// #824: multi-line text from the editor, then submitted. Every line shows
+// once, the host's output follows, and the next prompt goes under it. The
+// CRLF case is a file saved by a Windows editor, which reaches the buffer
+// unchanged.
+#[rstest::rstest]
+#[case::lf("echo one\necho two\necho three")]
+#[case::crlf("echo one\r\necho two\r\necho three")]
+fn multi_line_edit_submits_each_line_once(#[case] edited: &str) {
+    let mut session = Session::after_output(30, 10, &["out"]);
+    let prompt = FixedPrompt::new("> ", "");
+    session.paint(&prompt, "echo hello", "");
+
+    session.run_editor(QUIET_EDITOR);
+    session.paint(&prompt, edited, "");
+    session.submit();
+    session.host_output(b"ran\r\n");
+    session.next_prompt();
+    session.paint(&prompt, "", "");
+
+    assert_eq!(
+        session.screen.rows()[..7],
+        [
+            "out",
+            "> echo one",
+            "echo two",
+            "echo three",
+            "ran",
+            ">",
+            ""
+        ]
+    );
 }

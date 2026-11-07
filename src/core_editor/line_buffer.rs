@@ -216,10 +216,12 @@ impl LineBuffer {
         &self.lines
     }
 
-    /// Set to a single line of `buffer` and reset the `InsertionPoint` cursor to the end
+    /// Replaces the text with `buffer` and every cursor with a single point at
+    /// its end. No selection or secondary cursor survives: their positions
+    /// meant something in the old text only.
     pub fn set_buffer(&mut self, buffer: String) {
         self.lines = buffer;
-        self.set_head(self.lines.len());
+        self.selection = Selection::single(Cursor::point(self.lines.len()));
     }
 
     /// Calculates the current the user is on
@@ -417,10 +419,10 @@ impl LineBuffer {
         self.insert_char('\n');
     }
 
-    /// Empty buffer and reset cursor
+    /// Empties the buffer and replaces every cursor with a single point at 0.
     pub fn clear(&mut self) {
         self.lines = String::new();
-        self.set_head(0);
+        self.selection = Selection::single(Cursor::point(0));
     }
 
     /// Clear everything beginning at the cursor to the right/end.
@@ -2332,6 +2334,28 @@ mod test {
         buf.clear_range_safe(6..9);
         assert_eq!(buf.get_buffer(), "hello ld");
         assert_eq!(buf.cursor(), Cursor::new(6, 8));
+        buf.assert_valid();
+    }
+
+    #[test]
+    fn set_buffer_leaves_a_single_point_at_the_end() {
+        let mut buf = buffer_with("hello world");
+        buf.set_selection(Selection::new(Cursor::new(0, 5), [Cursor::point(8)]));
+
+        buf.set_buffer("hi".to_string());
+
+        assert_eq!(buf.selection().ranges(), [Cursor::point(2)]);
+        buf.assert_valid();
+    }
+
+    #[test]
+    fn clear_leaves_a_single_point_at_the_start() {
+        let mut buf = buffer_with("hello world");
+        buf.set_selection(Selection::new(Cursor::new(0, 5), [Cursor::point(8)]));
+
+        buf.clear();
+
+        assert_eq!(buf.selection().ranges(), [Cursor::point(0)]);
         buf.assert_valid();
     }
 }
